@@ -64,7 +64,13 @@ selects only the parts it needs, so each image contains nothing else:
 
 Two precise notes on the integer-only rule: the boot code resets the FP status
 register (`fcsr`) and leaves the FPU enabled, and the cell instruction verifier
-still accepts FP opcodes, although nothing in YesOS generates them.
+rejects floating point with the reason `floating point in a cell`. Rejected:
+the majors FMADD, FMSUB, FNMSUB, FNMADD and OP-FP (0x43, 0x47, 0x4B, 0x4F,
+0x53); the scalar loads and stores flh/flw/fld/flq and fsh/fsw/fsd/fsq (majors
+0x07 and 0x27 with funct3 1 to 4); and the vector floating-point arithmetic
+OPFVV and OPFVF (major 0x57, funct3 1 and 5). Vector loads and stores (funct3
+0 and 5 to 7 in 0x07/0x27), integer vector arithmetic and `vsetvl*` are still
+accepted.
 
 ### How it compares (design, not performance)
 
@@ -264,14 +270,14 @@ everything else             ---   kernel, vault key, devices, other cells
 The PMP cannot protect CSRs, so three mechanisms work together:
 - **PMP** (Z3-proven per cell, read back and verified by hart 0): the cell cannot leave its memory.
 - **W^X**: code is not writable by the cell and data is not executable, so it cannot create instructions.
-- **Instruction verifier**: hart 0 installs code only if it contains no SYSTEM-class instruction (CSR access, `ecall`, `mret`, `wfi`), no `fence.i`, no vendor/custom or compressed encodings. `mtvec`/`mie` are set by the kernel before locking, and the runtime contains no instruction that could change them, so the kill interrupt cannot be masked.
+- **Instruction verifier**: hart 0 installs code only if it contains no SYSTEM-class instruction (CSR access, `ecall`, `mret`, `wfi`), no `fence.i`, no vendor/custom or compressed encodings, and no floating point (scalar or vector). `mtvec`/`mie` are set by the kernel before locking, and the runtime contains no instruction that could change them, so the kill interrupt cannot be masked.
 
 Hart 0 parks a cell by holding its software interrupt pending (the cell cannot reach the CLINT to clear it), compiles HolyQ in *cell mode* straight into the arena (kernel functions and globals are compile errors; strings go to the cell's own pool; `kprintf` becomes an RPC whose format and `%s` pointers must lie inside the cell), verifies it, releases the cell and enforces a watchdog. The mailbox is treated as untrusted input.
 
 ```text
 cell                  status of each cell hart
 cell run <f.HQ> [n]   compile the file's function in cell mode and run it isolated
-cell test             19 checks: verifier rejections, legit work + RPC, and hostile
+cell test             30 checks: verifier rejections, legit work + RPC, and hostile
                       programs (read/write kernel data, touch the UART, write own
                       code, kernel pointer through print, infinite loop) contained
 ```

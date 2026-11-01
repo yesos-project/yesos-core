@@ -171,21 +171,37 @@ U32 cell_available_count(U0) {
 // ----------------------------------------------------------------------------
 
 // Allowed major opcodes (bits 6:0). Everything else is rejected, notably
-// SYSTEM (0x73: CSR access, ecall, ebreak, mret, wfi, sfence) and the
-// custom-0..3 opcodes reserved for vendor extensions.
+// SYSTEM (0x73: CSR access, ecall, ebreak, mret, wfi, sfence), the custom-0..3
+// opcodes reserved for vendor extensions and floating point (FMADD..OP-FP,
+// scalar FP loads/stores, OPFVV/OPFVF), so a cell cannot touch the FP state.
 static Bool opcode_allowed(U32 insn, const char** why) {
     U32 op = insn & 0x7F;
     U32 f3 = (insn >> 12) & 7;
     switch (op) {
         case 0x03: case 0x23:               // LOAD, STORE
-        case 0x07: case 0x27:               // LOAD-FP/STORE-FP (incl. vector)
         case 0x13: case 0x1B:               // OP-IMM, OP-IMM-32
         case 0x33: case 0x3B:               // OP, OP-32 (incl. M, Zba/Zbb)
         case 0x37: case 0x17:               // LUI, AUIPC
         case 0x63: case 0x6F: case 0x67:    // BRANCH, JAL, JALR
         case 0x2F:                          // AMO
-        case 0x43: case 0x47: case 0x4B: case 0x4F: case 0x53:   // FP
+            return TRUE;
+        case 0x07: case 0x27:               // LOAD-FP/STORE-FP, shared with vector
+            // funct3 1..4 are scalar flh/flw/fld/flq (fsh..fsq); 0 and 5..7
+            // are the vector load/store width encodings.
+            if (f3 >= 1 && f3 <= 4) {
+                *why = "floating point in a cell";
+                return FALSE;
+            }
+            return TRUE;
+        case 0x43: case 0x47: case 0x4B: case 0x4F: case 0x53:   // FMADD..FNMADD, OP-FP
+            *why = "floating point in a cell";
+            return FALSE;
         case 0x57:                          // OP-V (vsetvl* only touch vl/vtype)
+            // OPFVV (1) and OPFVF (5) are vector floating point
+            if (f3 == 1 || f3 == 5) {
+                *why = "floating point in a cell";
+                return FALSE;
+            }
             return TRUE;
         case 0x0F:                          // MISC-MEM: FENCE only, no FENCE.I
             if (f3 == 0) return TRUE;
@@ -848,6 +864,19 @@ Bool cell_self_test(U0) {
     static const U32 custom0[]    = { 0x0000000B };
     static const U32 compressed[] = { 0x00000001 };       // c.nop
     static const U32 benign[]     = { 0x00a50533, 0x00008067 };   // add a0,a0,a0; ret
+    // Floating point: scalar and vector-FP forms are rejected
+    static const U32 fadd_d[]     = { 0x02000053 };       // fadd.d ft0, ft0, ft0
+    static const U32 flw[]        = { 0x00052007 };       // flw ft0, 0(a0)
+    static const U32 fld[]        = { 0x00053007 };       // fld ft0, 0(a0)
+    static const U32 fsw[]        = { 0x00052027 };       // fsw ft0, 0(a0)
+    static const U32 fmadd_d[]    = { 0x02007043 };       // fmadd.d ft0, ft0, ft0, ft0
+    static const U32 vfadd_vv[]   = { 0x022190d7 };       // vfadd.vv v1, v2, v3
+    static const U32 vfadd_vf[]   = { 0x022550d7 };       // vfadd.vf v1, v2, fa0
+    // Vector forms that share those majors must still pass
+    static const U32 vle32[]      = { 0x02056087 };       // vle32.v v1, (a0)
+    static const U32 vse32[]      = { 0x020560a7 };       // vse32.v v1, (a0)
+    static const U32 vadd_vv[]    = { 0x022180d7 };       // vadd.vv v1, v2, v3
+    static const U32 vsetvli[]    = { 0x0d1572d7 };       // vsetvli t0, a0, e32, m1
     char why[96];
     ok &= st_expect("verifier rejects csrw mtvec", !cell_verify_code(csrw_mtvec, 1, why, sizeof(why)), NULL);
     ok &= st_expect("verifier rejects CSR access to mie", !cell_verify_code(csrc_mie, 1, why, sizeof(why)), NULL);
@@ -857,6 +886,17 @@ Bool cell_self_test(U0) {
     ok &= st_expect("verifier rejects fence.i", !cell_verify_code(fencei, 1, why, sizeof(why)), NULL);
     ok &= st_expect("verifier rejects custom opcodes", !cell_verify_code(custom0, 1, why, sizeof(why)), NULL);
     ok &= st_expect("verifier rejects compressed encodings", !cell_verify_code(compressed, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier rejects fadd.d", !cell_verify_code(fadd_d, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier rejects flw", !cell_verify_code(flw, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier rejects fld", !cell_verify_code(fld, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier rejects fsw", !cell_verify_code(fsw, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier rejects fmadd.d", !cell_verify_code(fmadd_d, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier rejects vfadd.vv", !cell_verify_code(vfadd_vv, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier rejects vfadd.vf", !cell_verify_code(vfadd_vf, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier accepts vle32.v", cell_verify_code(vle32, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier accepts vse32.v", cell_verify_code(vse32, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier accepts integer vector op", cell_verify_code(vadd_vv, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier accepts vsetvli", cell_verify_code(vsetvli, 1, why, sizeof(why)), NULL);
     ok &= st_expect("verifier accepts ordinary code", cell_verify_code(benign, 2, why, sizeof(why)), NULL);
 
     // Compiler: kernel symbols are not reachable from cell code
