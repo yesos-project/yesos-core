@@ -4,8 +4,14 @@
 #include "timer.h"
 #include "speaker.h"
 
+// The compiler runs on hart 0 with full privileges and its source is untrusted (any .HQ on disk),
+// so every limit below is a compile error: never a hang, a wild write or code that does less than
+// the source says. A local is one 8-byte slot; an array takes its bytes in slots as well.
 #define JIT_MAX_LOCALS 64
 #define JIT_MAX_JUMPS  64
+#define JIT_MAX_DEPTH  64              // expression and statement recursion, one counter (hart 0 has 64 KiB)
+#define JIT_FRAME_SIZE 560             // 16-byte aligned, holds 64 slots from offset 40 and the saved ra, s0
+#define JIT_BRANCH_REACH 4096          // bytes a conditional branch reaches, backwards and forwards
 
 typedef struct {
     char name[32];
@@ -25,9 +31,10 @@ typedef struct {
     size_t epilogue_jumps[JIT_MAX_JUMPS];
     int epilogue_jump_count;
 
-    // Error handling
+    // Error handling: the first error stops the compilation (compiler_ok)
     Bool error;
     char error_msg[128];
+    int  depth;                        // of compile_expr, compile_unary and compile_statement
 } JITCompiler;
 
 // String pool for literal strings used in JIT calls (e.g. kprintf format strings)
@@ -52,6 +59,49 @@ static U0 cell_compile_error(const char* what, const char* name) {
         g_cell_target->error = TRUE;
         ksnprintf(g_cell_target->error_msg, sizeof(g_cell_target->error_msg), "%s '%s'", what, name);
     }
+}
+
+// Records the first error. Everything recursive and every loop that calls it checks compiler_ok.
+static U0 compile_error(JITCompiler* c, const char* what) {
+    if (c->error) return;
+    c->error = TRUE;
+    StrNCpy(c->error_msg, what, sizeof(c->error_msg) - 1);
+    if (g_cell_target) cell_compile_error(what, c->func_name);
+    else kprintf("[JIT ERROR] %s '%s'\n", what, c->func_name);
+}
+
+// FALSE once there is an error or the emitter is full (it drops what it is given).
+static Bool compiler_ok(JITCompiler* c) {
+    if (!c->error && c->emit.count >= c->emit.capacity) compile_error(c, "function too large for the code arena:");
+    return !c->error;
+}
+
+static Bool depth_enter(JITCompiler* c) {
+    if (!compiler_ok(c)) return FALSE;
+    if (c->depth >= JIT_MAX_DEPTH) {
+        compile_error(c, "nested too deeply:");
+        return FALSE;
+    }
+    c->depth++;
+    return TRUE;
+}
+
+// A forward conditional branch: past its reach the encoding would wrap to another instruction.
+static U0 patch_branch_here(JITCompiler* c, size_t branch_idx) {
+    if ((c->emit.count - branch_idx) * 4 >= JIT_BRANCH_REACH) compile_error(c, "branch too far, split the function:");
+    rv64_patch_branch(&c->emit, branch_idx, c->emit.count);
+}
+
+// Takes a table slot for a local, or NULL and a compile error.
+static JITLocalVar* new_local(JITCompiler* c, const char* name) {
+    if (c->local_count >= JIT_MAX_LOCALS) {
+        compile_error(c, "too many locals:");
+        return NULL;
+    }
+    int slot = c->local_count++;
+    StrNCpy(c->locals[slot].name, name, 31);
+    c->locals[slot].offset = 40 + slot * 8;
+    return &c->locals[slot];
 }
 
 // Parser Helpers
@@ -281,6 +331,7 @@ static void compile_primary(JITCompiler* c, const char** p) {
         }
         str_buf[si] = '\0';
         if (**p == '"') (*p)++;
+        else if (**p) { compile_error(c, "string too long (126 characters) in"); return; }
 
         if (g_cell_target) {
             // Strings live in the cell's own data arena.
@@ -480,7 +531,8 @@ static void compile_primary(JITCompiler* c, const char** p) {
 
             // General function call
             int argc = 0;
-            while (**p && **p != ')') {
+            while (**p && **p != ')' && compiler_ok(c)) {
+                const char* before = *p;
                 compile_expr(c, p); // Arg in T0
                 rv64_emit_addi(&c->emit, RV_REG_SP, RV_REG_SP, -16);
                 rv64_emit_sd(&c->emit, RV_REG_T0, RV_REG_SP, 0);
@@ -491,6 +543,7 @@ static void compile_primary(JITCompiler* c, const char** p) {
                     (*p)++;
                     *p = skip_whitespace(*p);
                 }
+                if (*p == before) compile_error(c, "syntax error in the arguments of a call in");
             }
             if (**p == ')') (*p)++;
 
@@ -643,24 +696,18 @@ static void compile_primary(JITCompiler* c, const char** p) {
 
 static void compile_unary(JITCompiler* c, const char** p) {
     *p = skip_whitespace(*p);
-    if (**p == '-') {
-        (*p)++;
-        compile_unary(c, p);
-        rv64_emit_sub(&c->emit, RV_REG_T0, RV_REG_ZERO, RV_REG_T0);
-    } else if (**p == '~') {
-        (*p)++;
-        compile_unary(c, p);
-        rv64_emit_xori(&c->emit, RV_REG_T0, RV_REG_T0, -1);
-    } else if (**p == '!') {
-        (*p)++;
-        compile_unary(c, p);
-        rv64_emit_sltiu(&c->emit, RV_REG_T0, RV_REG_T0, 1);
-    } else if (**p == '+') {
-        (*p)++;
-        compile_unary(c, p);
-    } else {
+    char op = **p;
+    if (op != '-' && op != '~' && op != '!' && op != '+') {
         compile_primary(c, p);
+        return;
     }
+    (*p)++;
+    if (!depth_enter(c)) return;
+    compile_unary(c, p);
+    c->depth--;
+    if (op == '-') rv64_emit_sub(&c->emit, RV_REG_T0, RV_REG_ZERO, RV_REG_T0);
+    else if (op == '~') rv64_emit_xori(&c->emit, RV_REG_T0, RV_REG_T0, -1);
+    else if (op == '!') rv64_emit_sltiu(&c->emit, RV_REG_T0, RV_REG_T0, 1);
 }
 
 static void compile_multiplicative(JITCompiler* c, const char** p) {
@@ -897,7 +944,9 @@ static void compile_logical_or(JITCompiler* c, const char** p) {
 }
 
 static void compile_expr(JITCompiler* c, const char** p) {
+    if (!depth_enter(c)) return;
     compile_logical_or(c, p);
+    c->depth--;
 }
 
 // ----------------------------------------------------------------------------
@@ -1430,9 +1479,8 @@ static Bool try_auto_vectorize_for(JITCompiler* c, const char** p) {
     // Update idx_var to final count in local frame
     int loc_idx = find_local_var(c, idx_var);
     if (loc_idx < 0) {
-        loc_idx = c->local_count++;
-        StrNCpy(c->locals[loc_idx].name, idx_var, 31);
-        c->locals[loc_idx].offset = 40 + loc_idx * 8;
+        if (!new_local(c, idx_var)) return FALSE;
+        loc_idx = c->local_count - 1;
     }
     if (count_lit >= 0) {
         rv64_emit_li64(&c->emit, RV_REG_T0, (U64)count_lit);
@@ -1450,16 +1498,26 @@ static Bool try_auto_vectorize_for(JITCompiler* c, const char** p) {
     return TRUE;
 }
 
+static void compile_statement_body(JITCompiler* c, const char** p);
+
 static void compile_statement(JITCompiler* c, const char** p) {
+    if (!depth_enter(c)) return;
+    compile_statement_body(c, p);
+    c->depth--;
+}
+
+static void compile_statement_body(JITCompiler* c, const char** p) {
     *p = skip_comments_and_whitespace(*p);
     if (**p == '\0') return;
 
     // Block: { stmts }
     if (**p == '{') {
         (*p)++;
-        while (**p && **p != '}') {
+        while (**p && **p != '}' && compiler_ok(c)) {
+            const char* before = *p;
             compile_statement(c, p);
             *p = skip_comments_and_whitespace(*p);
+            if (*p == before) compile_error(c, "syntax error in");
         }
         if (**p == '}') (*p)++;
         return;
@@ -1477,32 +1535,50 @@ static void compile_statement(JITCompiler* c, const char** p) {
         *p = skip_whitespace(*p);
         if (**p == ';') (*p)++;
 
-        if (c->epilogue_jump_count < JIT_MAX_JUMPS) {
-            c->epilogue_jumps[c->epilogue_jump_count++] = 
-                rv64_emit_jal_placeholder(&c->emit, RV_REG_ZERO);
+        if (c->epilogue_jump_count >= JIT_MAX_JUMPS) {
+            compile_error(c, "too many return statements in");
+            return;
         }
+        c->epilogue_jumps[c->epilogue_jump_count++] =
+            rv64_emit_jal_placeholder(&c->emit, RV_REG_ZERO);
         return;
     }
 
-    // 2. if (<cond>) <then> else <else>
+    // 2. if (<cond>) <then> else <else>. An `else if` chain is a loop, not recursion, so its length
+    // is not nesting. Each end-of-branch jump holds the index of the previous one until it is patched.
     if (match_keyword(p, "if")) {
-        *p = skip_whitespace(*p);
-        if (**p == '(') (*p)++;
-        compile_expr(c, p); // Condition in T0
-        *p = skip_whitespace(*p);
-        if (**p == ')') (*p)++;
+        size_t chain = (size_t)-1;
+        while (compiler_ok(c)) {
+            *p = skip_whitespace(*p);
+            if (**p == '(') (*p)++;
+            compile_expr(c, p); // Condition in T0
+            *p = skip_whitespace(*p);
+            if (**p == ')') (*p)++;
 
-        size_t br_else = rv64_emit_branch_placeholder(&c->emit, 0x0 /* BEQ */, RV_REG_T0, RV_REG_ZERO);
-        compile_statement(c, p);
-
-        *p = skip_comments_and_whitespace(*p);
-        if (match_keyword(p, "else")) {
-            size_t j_end = rv64_emit_jal_placeholder(&c->emit, RV_REG_ZERO);
-            rv64_patch_branch(&c->emit, br_else, c->emit.count);
+            size_t br_else = rv64_emit_branch_placeholder(&c->emit, 0x0 /* BEQ */, RV_REG_T0, RV_REG_ZERO);
             compile_statement(c, p);
-            rv64_patch_jal(&c->emit, j_end, c->emit.count);
-        } else {
-            rv64_patch_branch(&c->emit, br_else, c->emit.count);
+
+            *p = skip_comments_and_whitespace(*p);
+            if (!match_keyword(p, "else")) {
+                patch_branch_here(c, br_else);
+                break;
+            }
+            size_t j_end = rv64_emit_jal_placeholder(&c->emit, RV_REG_ZERO);
+            if (j_end < c->emit.count) {
+                c->emit.code[j_end] = (U32)chain;
+                chain = j_end;
+            }
+            patch_branch_here(c, br_else);
+            *p = skip_comments_and_whitespace(*p);
+            if (match_keyword(p, "if")) continue;
+            compile_statement(c, p);
+            break;
+        }
+        while (chain != (size_t)-1) {
+            U32 prev = c->emit.code[chain];
+            c->emit.code[chain] = 0x6F;        // jal zero, 0: what rv64_patch_jal expects
+            rv64_patch_jal(&c->emit, chain, c->emit.count);
+            chain = prev == (U32)-1 ? (size_t)-1 : (size_t)prev;
         }
         return;
     }
@@ -1521,7 +1597,7 @@ static void compile_statement(JITCompiler* c, const char** p) {
 
         I32 back_off = (I32)((loop_start - c->emit.count) * 4);
         rv64_emit_jal(&c->emit, RV_REG_ZERO, back_off);
-        rv64_patch_branch(&c->emit, br_exit, c->emit.count);
+        patch_branch_here(c, br_exit);
         return;
     }
 
@@ -1567,7 +1643,7 @@ static void compile_statement(JITCompiler* c, const char** p) {
         I32 back_off = (I32)((loop_start - c->emit.count) * 4);
         rv64_emit_jal(&c->emit, RV_REG_ZERO, back_off);
         if (br_exit > 0) {
-            rv64_patch_branch(&c->emit, br_exit, c->emit.count);
+            patch_branch_here(c, br_exit);
         }
         return;
     }
@@ -1582,10 +1658,9 @@ static void compile_statement(JITCompiler* c, const char** p) {
         if (**p == '*') (*p)++;
         char var_name[32];
         if (extract_identifier(p, var_name, 31)) {
-            int slot = c->local_count++;
-            StrNCpy(c->locals[slot].name, var_name, 31);
-            int offset = 40 + slot * 8;
-            c->locals[slot].offset = offset;
+            JITLocalVar* var = new_local(c, var_name);
+            if (!var) return;
+            int offset = var->offset;
 
             *p = skip_whitespace(*p);
             // Check for array syntax: buf[64]
@@ -1594,13 +1669,17 @@ static void compile_statement(JITCompiler* c, const char** p) {
                 *p = skip_whitespace(*p);
                 I64 arr_size = 0;
                 while (is_digit(**p)) {
-                    arr_size = arr_size * 10 + (**p - '0');
+                    if (arr_size <= JIT_MAX_LOCALS * 8) arr_size = arr_size * 10 + (**p - '0');   // stops growing past any limit
                     (*p)++;
                 }
                 *p = skip_whitespace(*p);
                 if (**p == ']') (*p)++;
 
                 if (arr_size <= 0) arr_size = 32;
+                if (arr_size > (JIT_MAX_LOCALS - c->local_count) * 8) {
+                    compile_error(c, "too many locals: array too large in");
+                    return;
+                }
                 int extra_slots = (int)((arr_size + 7) / 8);
                 int data_offset = 40 + c->local_count * 8;
                 c->local_count += extra_slots;
@@ -1670,6 +1749,7 @@ Bool holyq_rv64_compile_func(const char* func_source, const char* override_name,
 
     // Parse parameters: (I64 a, I64 b, ...)
     while (*p && *p != ')') {
+        const char* before = p;
         p = skip_whitespace(p);
         if (*p == ')') break;
 
@@ -1682,15 +1762,16 @@ Bool holyq_rv64_compile_func(const char* func_source, const char* override_name,
 
         char param_name[32];
         if (extract_identifier(&p, param_name, 31)) {
-            int slot = comp.local_count++;
-            StrNCpy(comp.locals[slot].name, param_name, 31);
-            int offset = 40 + slot * 8;
-            comp.locals[slot].offset = offset;
+            if (!new_local(&comp, param_name)) return FALSE;
             comp.param_count++;
         }
 
         p = skip_whitespace(p);
         if (*p == ',') p++;
+        if (p == before) {
+            compile_error(&comp, "syntax error in the parameters of");
+            return FALSE;
+        }
     }
     if (*p == ')') p++;
 
@@ -1716,11 +1797,11 @@ Bool holyq_rv64_compile_func(const char* func_source, const char* override_name,
     rv64_emit_init(&comp.emit, code_start, max_insts, (U64)code_start);
 
 emit_body:
-    // 1. Function Prologue (512-byte stack frame, save RA and S0)
-    rv64_emit_addi(&comp.emit, RV_REG_SP, RV_REG_SP, -512);
-    rv64_emit_sd(&comp.emit, RV_REG_RA, RV_REG_SP, 504);
-    rv64_emit_sd(&comp.emit, RV_REG_S0, RV_REG_SP, 496);
-    rv64_emit_addi(&comp.emit, RV_REG_S0, RV_REG_SP, 512);
+    // 1. Function Prologue (stack frame with room for every slot, save RA and S0)
+    rv64_emit_addi(&comp.emit, RV_REG_SP, RV_REG_SP, -JIT_FRAME_SIZE);
+    rv64_emit_sd(&comp.emit, RV_REG_RA, RV_REG_SP, JIT_FRAME_SIZE - 8);
+    rv64_emit_sd(&comp.emit, RV_REG_S0, RV_REG_SP, JIT_FRAME_SIZE - 16);
+    rv64_emit_addi(&comp.emit, RV_REG_S0, RV_REG_SP, JIT_FRAME_SIZE);
 
     // 2. Store incoming arguments (a0..a7) into parameter stack slots
     for (int i = 0; i < comp.param_count && i < 8; i++) {
@@ -1736,16 +1817,15 @@ emit_body:
         rv64_patch_jal(&comp.emit, comp.epilogue_jumps[i], epilogue_idx);
     }
 
-    rv64_emit_ld(&comp.emit, RV_REG_RA, RV_REG_SP, 504);
-    rv64_emit_ld(&comp.emit, RV_REG_S0, RV_REG_SP, 496);
-    rv64_emit_addi(&comp.emit, RV_REG_SP, RV_REG_SP, 512);
+    rv64_emit_ld(&comp.emit, RV_REG_RA, RV_REG_SP, JIT_FRAME_SIZE - 8);
+    rv64_emit_ld(&comp.emit, RV_REG_S0, RV_REG_SP, JIT_FRAME_SIZE - 16);
+    rv64_emit_addi(&comp.emit, RV_REG_SP, RV_REG_SP, JIT_FRAME_SIZE);
     rv64_emit_ret(&comp.emit);
+
+    if (!compiler_ok(&comp)) return FALSE;          // nothing was committed
 
     if (g_cell_target) {
         // Code is installed by kernel/cell.c after verification, not registered.
-        if (comp.emit.count >= comp.emit.capacity) {
-            cell_compile_error("function too large for the cell code arena:", fn_name);
-        }
         g_cell_target->insts = (U32)comp.emit.count;
         if (out_code_size) *out_code_size = (U32)(comp.emit.count * 4);
         return !g_cell_target->error;
@@ -1818,6 +1898,7 @@ Bool holyq_rv64_eval_expr_native(const char* expr, I64* out_result) {
 
     // Compile expression: result in T0
     compile_expr(&comp, &p);
+    if (comp.error) return FALSE;
 
     // Return value in A0
     rv64_emit_addi(&comp.emit, RV_REG_A0, RV_REG_T0, 0);
@@ -1827,6 +1908,7 @@ Bool holyq_rv64_eval_expr_native(const char* expr, I64* out_result) {
     rv64_emit_ld(&comp.emit, RV_REG_S0, RV_REG_SP, 240);
     rv64_emit_addi(&comp.emit, RV_REG_SP, RV_REG_SP, 256);
     rv64_emit_ret(&comp.emit);
+    if (!compiler_ok(&comp)) return FALSE;          // cut short: it must not run
 
     // Flush CPU pipeline / I-cache
     rv64_flush_icache(g_expr_scratch_buffer, comp.emit.count * 4);

@@ -274,6 +274,28 @@ static Bool extract_block(const char** p, char* out, int max_len) {
     return (depth == 0);
 }
 
+// Recursion of the evaluator, one counter (hart 0 has 64 KiB and a level here costs more than one
+// of the compiler's). Past it, or on an argument that does not parse, the expression is an error.
+#define JIT_EVAL_MAX_DEPTH 32
+static U32  g_eval_depth = 0;
+static Bool g_eval_failed = FALSE;
+
+static I64 eval_fail(const char* what) {
+    if (!g_eval_failed) kprintf("[JIT ERROR] %s\n", what);
+    g_eval_failed = TRUE;
+    return 0;
+}
+
+static Bool eval_enter(U0) {
+    if (g_eval_failed) return FALSE;
+    if (g_eval_depth >= JIT_EVAL_MAX_DEPTH) {
+        eval_fail("expression nested too deeply");
+        return FALSE;
+    }
+    g_eval_depth++;
+    return TRUE;
+}
+
 // Recursive Expression Evaluator with Operator Precedence
 static I64 eval_primary(const char** p) {
     *p = skip_whitespace(*p);
@@ -374,7 +396,8 @@ static I64 eval_primary(const char** p) {
             U64 args[8] = {0};
             int argc = 0;
 
-            while (**p && **p != ')') {
+            while (**p && **p != ')' && !g_eval_failed) {
+                const char* before = *p;
                 *p = skip_whitespace(*p);
                 if (**p == ')') break;
                 I64 arg_val = eval_expr(p);
@@ -383,7 +406,9 @@ static I64 eval_primary(const char** p) {
                 }
                 *p = skip_whitespace(*p);
                 if (**p == ',') (*p)++;
+                if (*p == before) eval_fail("syntax error in the arguments of a call");
             }
+            if (g_eval_failed) return 0;                   // never a call with half its arguments
             if (**p == ')') (*p)++;
 
             // 1. Check registered symbols and native JIT-compiled functions first
@@ -439,11 +464,13 @@ static I64 eval_primary(const char** p) {
 
 static I64 eval_unary(const char** p) {
     *p = skip_whitespace(*p);
-    if (**p == '-') { (*p)++; return -eval_unary(p); }
-    if (**p == '+') { (*p)++; return eval_unary(p); }
-    if (**p == '!') { (*p)++; return !eval_unary(p); }
-    if (**p == '~') { (*p)++; return ~eval_unary(p); }
-    return eval_primary(p);
+    char op = **p;
+    if (op != '-' && op != '+' && op != '!' && op != '~') return eval_primary(p);
+    (*p)++;
+    if (!eval_enter()) return 0;
+    I64 v = eval_unary(p);
+    g_eval_depth--;
+    return op == '-' ? -v : op == '!' ? !v : op == '~' ? ~v : v;
 }
 
 static I64 eval_multiplicative(const char** p) {
@@ -615,7 +642,11 @@ static I64 eval_logical_or(const char** p) {
 }
 
 static I64 eval_expr(const char** p) {
-    return eval_logical_or(p);
+    if (g_eval_depth == 0) g_eval_failed = FALSE;
+    if (!eval_enter()) return 0;
+    I64 v = eval_logical_or(p);
+    g_eval_depth--;
+    return v;
 }
 
 I64 holyq_jit_eval_expression(const char* expr) {
