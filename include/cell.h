@@ -78,7 +78,9 @@
 #define CELL_RPC_INPUT    6           // next input event (CELL_IN_*), 0 when there is none
 #define CELL_RPC_DOC_SET  7           // a0 = name, a1 = value (both NUL-terminated, in cell data,
                                       // at most CELL_DOC_STR_MAX bytes each): the product's doc hook,
-                                      // if any. Module "gfx" only; result 0, or -1 if refused.
+                                      // if any. Module "gfx" only. Result 0 means the core checked and copied them
+                                      // and called the hook, not that the product kept them (it may refuse, e.g.
+                                      // a full table); -1 means the core refused them.
 #define CELL_DOC_STR_MAX  63
 
 // Input events, as returned by input() in a cell program:
