@@ -513,12 +513,15 @@ typedef struct {
     char name[32];
     U32  input[CELL_INPUT_QUEUE];       // events for input(), oldest first
     U32  in_head, in_count;
+    U32  gen;                           // changes at every start (cell_app_generation)
+    Bool doc_warned;                    // a refused doc_set was reported for this job
 } CellJob;
 
 static CellFrameFn g_frame_hook;
 static CellEndFn   g_end_hook;
 
 static CellJob g_jobs[CELL_MAX];
+static U32     g_job_gen;
 
 
 static inline U32* cell_canvas(U32 k) {
@@ -559,6 +562,54 @@ static U0 cell_service_text(U32 k, CellMailbox* mb) {
 }
 #endif // YESOS_WITH_GFX
 
+// RPC doc_set: name and value are copied out of the cell's data arena exactly once (another hart
+// can change that memory at any moment) and only the copies are used. A string longer than
+// CELL_DOC_STR_MAX, empty name, a pointer outside the arena or a string with no NUL before the
+// arena ends is refused whole: never truncated. No hook: refused too.
+#ifndef YESOS_WITH_GFX
+static U0 cell_service_doc_set(U32 k, CellMailbox* mb) {
+    (void)k;
+    mb->rpc_result = (U64)-1;
+}
+#else
+static CellDocFn g_doc_hook;
+
+U0 cell_set_doc_hook(CellDocFn fn) {
+    g_doc_hook = fn;
+}
+
+// Copies the string at ptr into out (max + 1 bytes). FALSE if ptr is not in the arena or no NUL
+// comes within max + 1 bytes or before the arena ends. Counts from hi - ptr, so no sum can wrap.
+static Bool cell_copy_exact(U32 k, U64 ptr, char* out, size_t max) {
+    U64 lo = cell_data_start(k), hi = cell_data_end(k);
+    if (ptr < lo || ptr >= hi) return FALSE;
+    U64 room = hi - ptr;
+    for (size_t i = 0; i <= max && i < room; i++) {
+        char ch = *(volatile const char*)(uintptr_t)(ptr + i);
+        out[i] = ch;
+        if (ch == '\0') return TRUE;
+    }
+    return FALSE;
+}
+
+static U0 cell_service_doc_set(U32 k, CellMailbox* mb) {
+    char name[CELL_DOC_STR_MAX + 1], value[CELL_DOC_STR_MAX + 1];
+    mb->rpc_result = (U64)-1;
+    if (!g_doc_hook) return;
+    if (!cell_copy_exact(k, mb->rpc_args[0], name, CELL_DOC_STR_MAX) || name[0] == '\0' ||
+        !cell_copy_exact(k, mb->rpc_args[1], value, CELL_DOC_STR_MAX)) {
+        if (!g_jobs[k].doc_warned) {
+            g_jobs[k].doc_warned = TRUE;
+            kprintf("[cell %u] <rejected doc_set: bad pointer, empty name or a string over %u bytes>\n",
+                    CELL_FIRST_HART + k, (U32)CELL_DOC_STR_MAX);
+        }
+        return;
+    }
+    g_doc_hook(k, name, value);
+    mb->rpc_result = 0;
+}
+#endif // YESOS_WITH_GFX
+
 static U0 cell_service_rpc(U32 k, CellMailbox* mb) {
     U64 op = mb->rpc_op;
     if (op == CELL_RPC_PRINT) {
@@ -585,6 +636,8 @@ static U0 cell_service_rpc(U32 k, CellMailbox* mb) {
         g_jobs[k].frames++;
         if (g_frame_hook && g_jobs[k].async) g_frame_hook(k, cell_canvas(k), g_jobs[k].frames);
         mb->rpc_result = g_jobs[k].frames;
+    } else if (op == CELL_RPC_DOC_SET) {
+        cell_service_doc_set(k, mb);
     } else if (op == CELL_RPC_INPUT) {
         CellJob* j = &g_jobs[k];
         mb->rpc_result = 0;
@@ -685,6 +738,8 @@ static Bool cell_job_start(const char* source, const char* entry, const I64* arg
     j->stop = FALSE;
     j->sleep_until = 0;
     j->in_head = j->in_count = 0;
+    j->gen = ++g_job_gen;
+    j->doc_warned = FALSE;
     StrNCpy(j->name, name ? name : "cell program", sizeof(j->name) - 1);
     cell_release(k);
     *k_out = k;
@@ -768,6 +823,10 @@ Bool cell_start_app(const char* source, const char* name, U32 timeout_ms, CellRe
 U0 cell_set_app_hooks(CellFrameFn frame, CellEndFn end) {
     g_frame_hook = frame;
     g_end_hook = end;
+}
+
+U32 cell_app_generation(U32 cell) {
+    return cell < CELL_MAX ? g_jobs[cell].gen : 0;
 }
 
 Bool cell_app_running(U32 cell) {

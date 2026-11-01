@@ -76,16 +76,22 @@
 #define CELL_RPC_TEXT     4           // a0 = x, a1 = y, a2 = string (in cell data), a3 = color
 #define CELL_RPC_PRESENT  5           // frame done (to the product's frame hook, if any)
 #define CELL_RPC_INPUT    6           // next input event (CELL_IN_*), 0 when there is none
+#define CELL_RPC_DOC_SET  7           // a0 = name, a1 = value (both NUL-terminated, in cell data,
+                                      // at most CELL_DOC_STR_MAX bytes each): the product's doc hook,
+                                      // if any. Module "gfx" only; result 0, or -1 if refused.
+#define CELL_DOC_STR_MAX  63
 
 // Input events, as returned by input() in a cell program:
 //   1 .. 0x10FFFF                 a typed character (Unicode; Enter 10, Backspace 8, Esc 27)
 //   CELL_IN_UP .. CELL_IN_RIGHT   arrow keys
 //   CELL_IN_PRESS | x << 16 | y   a pointer press at canvas pixel (x, y)
+//   CELL_IN_ACTION | n            a document's numeric button n (0 .. 0x3FFFFFFF), sent by the product
 #define CELL_IN_UP        0x110001
 #define CELL_IN_DOWN      0x110002
 #define CELL_IN_LEFT      0x110003
 #define CELL_IN_RIGHT     0x110004
 #define CELL_IN_PRESS     0x80000000u
+#define CELL_IN_ACTION    0x40000000u
 #define CELL_INPUT_QUEUE  16
 
 #ifndef __ASSEMBLER__
@@ -163,6 +169,17 @@ I32   cell_app_start(const char* source, const char* name, U32 timeout_ms, CellR
 Bool  cell_app_stop(U32 cell);                 // ends it at the next poll: CELL_RESULT_STOPPED
 Bool  cell_app_input(U32 cell, U32 event);     // queues an event; FALSE if not running or full
 Bool  cell_app_running(U32 cell);
+
+// Logic for a document (YesOS Desktop): the program's doc_set(name, value) reaches this hook on
+// hart 0. name and value are kernel copies, each at most CELL_DOC_STR_MAX bytes, NUL-terminated;
+// the cell's pointers were checked and the strings copied once before the call. The hook must only
+// store (it runs while the cell waits, and a cell can call it in a loop); no hook: doc_set is
+// refused. A hook must also check cell_app_generation(cell) against the one it saved when it bound
+// the cell, because a cell index is reused by the next app. Only in images with the "gfx" module.
+typedef U0 (*CellDocFn)(U32 cell, const char* name, const char* value);
+U0    cell_set_doc_hook(CellDocFn fn);
+// Which job a cell is running (or ran last): changes at every start, never 0 once started.
+U32   cell_app_generation(U32 cell);
 
 U32   cell_available_count(U0);
 U0    cell_print_status(U0);

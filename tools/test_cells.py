@@ -46,6 +46,11 @@ def main():
         m = vm.send("cell run /HOME/SQ.HQ 12", 4)
         check("[CELL] result = 145" in vm.since(m), "cell run executes a HolyQ file in the cell")
 
+        # doc_set (RPC 7) is the product's: with no doc hook set (the self-test image has none) it is refused and does nothing
+        m = vm.send('write /HOME/DS.HQ U0 Main() { kprintf("DS %d", doc_set("a", "b")); } Main();', 3)
+        m = vm.send("cell run /HOME/DS.HQ", 4)
+        check("DS -1" in vm.since(m), "doc_set with no hook set returns -1 and does nothing")
+
         m = vm.send("pmp test", 3)
         check("ALL PROBES MATCH THE POLICY" in vm.since(m), "kernel PMP self-test still passes")
         time.sleep(1)
