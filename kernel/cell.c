@@ -825,9 +825,11 @@ U0 cell_set_app_hooks(CellFrameFn frame, CellEndFn end) {
     g_end_hook = end;
 }
 
+#ifdef YESOS_WITH_GFX
 U32 cell_app_generation(U32 cell) {
     return cell < CELL_MAX ? g_jobs[cell].gen : 0;
 }
+#endif // YESOS_WITH_GFX
 
 Bool cell_app_running(U32 cell) {
     return cell < CELL_MAX && g_jobs[cell].active && g_jobs[cell].async;

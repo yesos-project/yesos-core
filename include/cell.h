@@ -181,6 +181,7 @@ Bool  cell_app_running(U32 cell);
 typedef U0 (*CellDocFn)(U32 cell, const char* name, const char* value);
 U0    cell_set_doc_hook(CellDocFn fn);
 // Which job a cell is running (or ran last): changes at every start, never 0 once started.
+// Part of the doc hook: only in images with the "gfx" module.
 U32   cell_app_generation(U32 cell);
 
 U32   cell_available_count(U0);

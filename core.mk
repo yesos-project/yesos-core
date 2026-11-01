@@ -71,7 +71,7 @@ CORE_math_SRCS     = $(addprefix $(CORE)/math/, ym_math.c ym_rvv.c ym_dispatch.c
                      ym_selftest.c ym_shell.c)                              # yesmath (tables 36 KiB)
 
 # Symbols of the modules that were not selected must not be in the image.
-FORBIDDEN_SYMBOLS += $(if $(filter gfx,$(CORE_MODULES)),,font_ g_font_)
+FORBIDDEN_SYMBOLS += $(if $(filter gfx,$(CORE_MODULES)),,font_ g_font_ cell_app_generation cell_set_doc_hook)
 FORBIDDEN_SYMBOLS += $(if $(filter lineedit,$(CORE_MODULES)),,ledit_)
 FORBIDDEN_SYMBOLS += $(if $(filter math,$(CORE_MODULES)),,ym_)
 FORBIDDEN_SYMBOLS += $(if $(filter chacha,$(CORE_MODULES)),,cc20_)
