@@ -147,7 +147,7 @@ def main():
         res = vm.since(m)
         check("ALL HOSTILE PROGRAMS CONTAINED" in res, "cell security self-test")
         npass = res.count("[PASS]")
-        check(npass == 30 and "[FAIL]" not in res, f"self-test: {npass}/30 checks")
+        check(npass == 31 and "[FAIL]" not in res, f"self-test: {npass}/31 checks")
         check("hello from an isolated cell, x=42" in res, "cell output arrives through the RPC")
         check("<pointer outside cell refused>" in res, "kernel pointer passed to print is refused")
         check("KERNEL-SECRET" not in res, "kernel secret never printed")

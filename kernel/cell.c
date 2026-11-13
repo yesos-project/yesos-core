@@ -227,6 +227,12 @@ Bool cell_verify_code(const U32* code, size_t count, char* why, size_t why_len) 
         } else {
             opcode_allowed(insn, &reason);
         }
+        // With C enabled a jump to a 2-byte offset decodes the word that
+        // straddles two instructions; it must not be a SYSTEM instruction.
+        if (!reason && i + 1 < count &&
+            (((insn >> 16) | (code[i + 1] << 16)) & 0x7F) == 0x73) {
+            reason = "SYSTEM instruction at a 2-byte offset";
+        }
         if (reason) {
             if (why) ksnprintf(why, why_len, "insn %u (0x%08x): %s", (U32)i, insn, reason);
             return FALSE;
@@ -925,6 +931,8 @@ Bool cell_self_test(U0) {
     static const U32 custom0[]    = { 0x0000000B };
     static const U32 compressed[] = { 0x00000001 };       // c.nop
     static const U32 benign[]     = { 0x00a50533, 0x00008067 };   // add a0,a0,a0; ret
+    // lui t1, 0x730 ; nop: the word at offset 2 is 0x00130073, a SYSTEM opcode
+    static const U32 straddle[]   = { 0x00730337, 0x00000013 };
     // Floating point: scalar and vector-FP forms are rejected
     static const U32 fadd_d[]     = { 0x02000053 };       // fadd.d ft0, ft0, ft0
     static const U32 flw[]        = { 0x00052007 };       // flw ft0, 0(a0)
@@ -947,6 +955,7 @@ Bool cell_self_test(U0) {
     ok &= st_expect("verifier rejects fence.i", !cell_verify_code(fencei, 1, why, sizeof(why)), NULL);
     ok &= st_expect("verifier rejects custom opcodes", !cell_verify_code(custom0, 1, why, sizeof(why)), NULL);
     ok &= st_expect("verifier rejects compressed encodings", !cell_verify_code(compressed, 1, why, sizeof(why)), NULL);
+    ok &= st_expect("verifier rejects SYSTEM at a 2-byte offset", !cell_verify_code(straddle, 2, why, sizeof(why)), NULL);
     ok &= st_expect("verifier rejects fadd.d", !cell_verify_code(fadd_d, 1, why, sizeof(why)), NULL);
     ok &= st_expect("verifier rejects flw", !cell_verify_code(flw, 1, why, sizeof(why)), NULL);
     ok &= st_expect("verifier rejects fld", !cell_verify_code(fld, 1, why, sizeof(why)), NULL);
