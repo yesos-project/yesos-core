@@ -224,15 +224,16 @@ static void emit_rvv_loop(JITCompiler* c, int op, U8 r_dst, U8 r_src1, U8 r_src2
     size_t br_skip = rv64_emit_branch_placeholder(&c->emit, 0x0 /* BEQ */, r_count, RV_REG_ZERO);
 
     if (op == RVV_OP_DOT_VV || op == RVV_OP_SUM_V) {
-        // Initialize accumulator vector v0 to 0
-        rv64_emit_vsetvli(&c->emit, RV_REG_T0, r_count, RVV_SEW_E64, RVV_LMUL_M1, TRUE, TRUE);
+        // Initialize all VLMAX accumulator lanes of v0 to 0 (rs1=zero sets vl=VLMAX).
+        rv64_emit_vsetvli(&c->emit, RV_REG_T0, RV_REG_ZERO, RVV_SEW_E64, RVV_LMUL_M1, TRUE, TRUE);
         rv64_emit_vmv_v_i(&c->emit, 0, 0); // v0 = 0
     }
 
     size_t loop_start = c->emit.count;
 
-    // vsetvli t0, r_count, e64, m1, ta, ma
-    rv64_emit_vsetvli(&c->emit, RV_REG_T0, r_count, RVV_SEW_E64, RVV_LMUL_M1, TRUE, TRUE);
+    // Reduction accumulators need tail-undisturbed (tu) so a final partial strip preserves prior lanes.
+    Bool ta = (op != RVV_OP_DOT_VV && op != RVV_OP_SUM_V);
+    rv64_emit_vsetvli(&c->emit, RV_REG_T0, r_count, RVV_SEW_E64, RVV_LMUL_M1, ta, TRUE);
 
     if (op == RVV_OP_ADD_VV || op == RVV_OP_SUB_VV || op == RVV_OP_MUL_VV ||
         op == RVV_OP_AND_VV || op == RVV_OP_OR_VV || op == RVV_OP_XOR_VV ||
@@ -287,6 +288,8 @@ static void emit_rvv_loop(JITCompiler* c, int op, U8 r_dst, U8 r_src1, U8 r_src2
     rv64_emit_bne(&c->emit, r_count, RV_REG_ZERO, loop_off);
 
     if (op == RVV_OP_DOT_VV || op == RVV_OP_SUM_V) {
+        // Restore vl = VLMAX so vredsum.vs reduces all lanes even after a partial tail strip.
+        rv64_emit_vsetvli(&c->emit, RV_REG_T0, RV_REG_ZERO, RVV_SEW_E64, RVV_LMUL_M1, TRUE, TRUE);
         // Horizontal reduction sum across SIMD vector lanes
         rv64_emit_vmv_v_i(&c->emit, 2, 0); // v2 = scalar 0
         rv64_emit_vredsum_vs(&c->emit, 1, 0, 2); // v1[0] = sum(v0)
